@@ -31,6 +31,7 @@ The test file should have 2 columns: One for the sentences and one for the expec
 
 The app will preprocess the data for certain abbrieviation or typos closest to terms listed in the .txt file first. If preprocessing is not needed, just upload a blank .txt file.
 The first term of each block will be replaced for every version listed below it. Each block is separated with "endterm".
+
 ![](images/02.png)
 
 The accuracy of preprocessing can be modified by changing "Fuzzy Threshold", the higher the stricter.
