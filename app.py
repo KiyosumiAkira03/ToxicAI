@@ -18,6 +18,9 @@ MODELS = {
 # Adjust between 0.0 and 1.0 (higher = stricter typo matching)
 FUZZY_THRESHOLD = 0.80
 
+# Minimum probability required to assign a label; otherwise "UNCERTAIN"
+CONFIDENCE_THRESHOLD = 0.70
+
 
 def load_keyword_map(txt_path):
     """Reads a keywords.txt file grouped by 'endterm' into (variant, target) pairs."""
@@ -77,6 +80,10 @@ def fuzzy_replace_word(word, single_word_variants, protected_words, threshold):
 
 
 def preprocess_texts(texts, keyword_pairs, threshold=FUZZY_THRESHOLD):
+    """Applies lowercasing, exact phrase/word replacement, and fuzzy typo matching."""
+    texts = [t.lower() for t in texts]
+    if not keyword_pairs:
+        return texts
     """Applies exact phrase/word replacement followed by fuzzy typo matching."""
     if not keyword_pairs:
         return texts
@@ -129,7 +136,7 @@ def preprocess_texts(texts, keyword_pairs, threshold=FUZZY_THRESHOLD):
         for key, target in replaced_placeholders.items():
             temp = temp.replace(key, target)
 
-        processed.append(temp)
+        processed.append(temp.lower())
 
     return processed
 
@@ -159,7 +166,7 @@ def browse_keywords():
         kw_var.set(path)
 
 
-def predict_texts(model_dir, texts, batch_size=16):
+def predict_texts(model_dir, texts, conf_threshold=CONFIDENCE_THRESHOLD, batch_size=16):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
@@ -170,6 +177,8 @@ def predict_texts(model_dir, texts, batch_size=16):
     model.eval()
 
     labels = []
+    confidences = []
+
     for i in range(0, len(texts), batch_size):
         batch = texts[i : i + batch_size]
         inputs = tokenizer(
@@ -182,12 +191,20 @@ def predict_texts(model_dir, texts, batch_size=16):
 
         with torch.no_grad():
             outputs = model(**inputs)
-            pred_ids = torch.argmax(outputs.logits, dim=-1).cpu().tolist()
+            probs = torch.softmax(outputs.logits, dim=-1)
+            max_probs, pred_ids = torch.max(probs, dim=-1)
 
-        for pid in pred_ids:
-            labels.append(model.config.id2label.get(pid, str(pid)))
+            max_probs = max_probs.cpu().tolist()
+            pred_ids = pred_ids.cpu().tolist()
 
-    return labels
+        for pid, prob in zip(pred_ids, max_probs):
+            confidences.append(round(prob, 4))
+            if prob >= conf_threshold:
+                labels.append(model.config.id2label.get(pid, str(pid)))
+            else:
+                labels.append("UNCERTAIN")
+
+    return labels, confidences
 
 
 def run_classification():
@@ -211,12 +228,23 @@ def run_classification():
         return
 
     try:
-        threshold = float(threshold_var.get())
-        if not (0.0 <= threshold <= 1.0):
+        fuzzy_threshold = float(fuzzy_var.get())
+        if not (0.0 <= fuzzy_threshold <= 1.0):
             raise ValueError
     except ValueError:
         messagebox.showwarning(
             "Invalid Threshold", "Fuzzy threshold must be a number between 0.0 and 1.0."
+        )
+        return
+
+    try:
+        conf_threshold = float(conf_var.get())
+        if not (0.0 <= conf_threshold <= 1.0):
+            raise ValueError
+    except ValueError:
+        messagebox.showwarning(
+            "Invalid Threshold",
+            "Confidence threshold must be a number between 0.0 and 1.0.",
         )
         return
 
@@ -233,12 +261,16 @@ def run_classification():
             status_var.set("Preprocessing keywords (exact + fuzzy)...")
             root.update_idletasks()
             kw_pairs = load_keyword_map(kw_path)
-            texts = preprocess_texts(texts, kw_pairs, threshold=threshold)
+            texts = preprocess_texts(texts, kw_pairs, threshold=fuzzy_threshold)
             df["preprocessed_text"] = texts
 
         status_var.set("Loading model and classifying (may take a moment)...")
         root.update_idletasks()
-        df["predicted_label"] = predict_texts(model_dir, texts)
+        labels, confidences = predict_texts(
+            model_dir, texts, conf_threshold=conf_threshold
+        )
+        df["predicted_label"] = labels
+        df["confidence"] = confidences
 
         base, ext = os.path.splitext(excel_path)
         out_path = f"{base}_classified{ext}"
@@ -254,7 +286,7 @@ def run_classification():
 # --- GUI Setup ---
 root = tk.Tk()
 root.title("Text Classifier")
-root.geometry("480x325")
+root.geometry("480x360")
 root.resizable(False, False)
 
 default_kw = os.path.join(BASE_DIR, "keywords.txt")
@@ -263,7 +295,8 @@ model_var = tk.StringVar(value=list(MODELS.keys())[0])
 file_var = tk.StringVar()
 col_var = tk.StringVar()
 kw_var = tk.StringVar(value=default_kw if os.path.exists(default_kw) else "")
-threshold_var = tk.StringVar(value=str(FUZZY_THRESHOLD))
+fuzzy_var = tk.StringVar(value=str(FUZZY_THRESHOLD))
+conf_var = tk.StringVar(value=str(CONFIDENCE_THRESHOLD))
 status_var = tk.StringVar(value="Ready")
 
 frame = ttk.Frame(root, padding=16)
@@ -291,18 +324,26 @@ ttk.Entry(kw_row, textvariable=kw_var, width=28).pack(side="left")
 ttk.Button(kw_row, text="Browse", command=browse_keywords).pack(side="left", padx=(4, 0))
 
 ttk.Label(frame, text="5. Fuzzy Threshold:").grid(row=4, column=0, sticky="w", pady=4)
-thresh_row = ttk.Frame(frame)
-thresh_row.grid(row=4, column=1, sticky="w", pady=4)
-ttk.Entry(thresh_row, textvariable=threshold_var, width=8).pack(side="left")
-ttk.Label(thresh_row, text="(0.0–1.0, higher = stricter)", foreground="gray").pack(
+fuzzy_row = ttk.Frame(frame)
+fuzzy_row.grid(row=4, column=1, sticky="w", pady=4)
+ttk.Entry(fuzzy_row, textvariable=fuzzy_var, width=8).pack(side="left")
+ttk.Label(fuzzy_row, text="(0.0–1.0, higher = stricter)", foreground="gray").pack(
+    side="left", padx=(6, 0)
+)
+
+ttk.Label(frame, text="6. Conf. Threshold:").grid(row=5, column=0, sticky="w", pady=4)
+conf_row = ttk.Frame(frame)
+conf_row.grid(row=5, column=1, sticky="w", pady=4)
+ttk.Entry(conf_row, textvariable=conf_var, width=8).pack(side="left")
+ttk.Label(conf_row, text="(below = UNCERTAIN)", foreground="gray").pack(
     side="left", padx=(6, 0)
 )
 
 ttk.Button(frame, text="Run", command=run_classification).grid(
-    row=5, column=0, columnspan=2, pady=18
+    row=6, column=0, columnspan=2, pady=18
 )
 ttk.Label(frame, textvariable=status_var, foreground="gray").grid(
-    row=6, column=0, columnspan=2
+    row=7, column=0, columnspan=2
 )
 
 root.mainloop()
